@@ -22,7 +22,7 @@
             --live-red: #ff3333;
             --bayern-red: #dc052d;
         }
-- { box-sizing: border-box; margin: 0; padding: 0; font-family: system-ui, -apple-system, sans-serif; }
+        * { box-sizing: border-box; margin: 0; padding: 0; font-family: system-ui, -apple-system, sans-serif; }
         body { background-color: var(--bg-color); color: var(--text-main); padding: 15px; display: flex; justify-content: center; }
         .container { width: 100%; max-width: 950px; }
 
@@ -31,7 +31,7 @@
         .subtitle { color: var(--text-muted); font-size: 0.95rem; }
         .author-sub { color: var(--accent-color); font-size: 0.8rem; font-weight: 500; margin-top: 4px; letter-spacing: 0.5px; text-transform: uppercase; }
 
-        .status-box { background: #161b22; border: 1px solid var(--accent-color); padding: 10px 15px; border-radius: 8px; margin-bottom: 20px; font-size: 0.85rem; display: flex; justify-content: space-between; align-items: center; }
+        .status-box { background: #161b22; border: 1px solid var(--accent-color); padding: 10px 15px; border-radius: 8px; margin-bottom: 20px; font-size: 0.85rem; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; }
 
         /* Laufband Design & interaktiver Ticker-Schalter */
         .ticker-wrapper { width: 100%; background: #0c0809; border: 1px solid var(--border-color); border-radius: 10px; overflow: hidden; margin-bottom: 20px; display: flex; align-items: center; height: 48px; position: relative; }
@@ -200,7 +200,7 @@
         <header>
             <h1>
                 <img src="https://media.api-sports.io/football/leagues/78.png" alt="1. Bundesliga Logo" style="height: 45px; width: 45px; object-fit: contain; vertical-align: middle;">
-1. Bundesliga
+                1. Bundesliga
             </h1>
             <div class="subtitle">Live, Team-Statistiken, Aufstellungen & Bestenlisten (Saison 2026/27)</div>
             <div class="author-sub">
@@ -345,15 +345,33 @@
         function safeGetStorage(key, fallback) {
             try {
                 const val = localStorage.getItem(key);
-                return val ? JSON.parse(val) : fallback;
+                return val !== null ? JSON.parse(val) : fallback;
             } catch(e) {
                 return fallback;
+            }
+        }
+
+        function safeSetStorage(key, value) {
+            try {
+                localStorage.setItem(key, JSON.stringify(value));
+            } catch(e) {
+                // Falls localStorage voll ist (z.B. durch Spiel-Caches), große Caches leeren & erneut speichern
+                try {
+                    localStorage.removeItem('bl_fixture_details_cache');
+                    localStorage.removeItem('bl_player_photo_cache');
+                    localStorage.setItem(key, JSON.stringify(value));
+                } catch(e2) {}
             }
         }
 
         let previousScores = safeGetStorage('bl_previous_scores', {});
         let smartPollingInterval = null;
         let isLivePollingEnabled = safeGetStorage('bl_live_polling_enabled', true);
+        if (typeof isLivePollingEnabled !== 'boolean') {
+            isLivePollingEnabled = true;
+            safeSetStorage('bl_live_polling_enabled', true);
+        }
+
         let recentGoalsList = safeGetStorage('bl_recent_goals_cache', []);
         let playerPhotoCache = safeGetStorage('bl_player_photo_cache', {});
         let cachedTeamPlayersData = [];
@@ -363,9 +381,16 @@
         const processingFinals = new Set();
         const processingGoals = new Set();
 
+        function showDebugNotice(msg, isError = true) {
+            const banner = document.getElementById("apiStatusBanner");
+            if (!banner) return;
+            banner.style.borderColor = isError ? "#ff3333" : "#00ff87";
+            banner.innerHTML = `<span style="color:${isError ? '#ff3333' : '#00ff87'}; font-weight:bold;">${msg}</span>`;
+        }
+
         function toggleTicker() {
             isTickerVisible = !isTickerVisible;
-            try { localStorage.setItem('bl_ticker_visible', JSON.stringify(isTickerVisible)); } catch(e){}
+            safeSetStorage('bl_ticker_visible', isTickerVisible);
             updateTickerVisibilityUI();
         }
 
@@ -386,7 +411,7 @@
         function cachePlayerPhoto(playerId, photoUrl) {
             if (playerId && photoUrl && !playerPhotoCache[playerId]) {
                 playerPhotoCache[playerId] = photoUrl;
-                try { localStorage.setItem('bl_player_photo_cache', JSON.stringify(playerPhotoCache)); } catch(e){}
+                safeSetStorage('bl_player_photo_cache', playerPhotoCache);
             }
         }
 
@@ -436,7 +461,7 @@
 
         function toggleLivePolling() {
             isLivePollingEnabled = !isLivePollingEnabled;
-            try { localStorage.setItem('bl_live_polling_enabled', JSON.stringify(isLivePollingEnabled)); } catch(e){}
+            safeSetStorage('bl_live_polling_enabled', isLivePollingEnabled);
             updateLivePollingUI();
 
             if (isLivePollingEnabled) {
@@ -448,6 +473,13 @@
                 }
             }
         }
+
+        // Sofort neu laden & Timer neu starten, wenn App/Tab wieder sichtbar wird
+        document.addEventListener('visibilitychange', () => {
+            if (!document.hidden && isLivePollingEnabled && currentMatchday) {
+                loadMatchday(currentMatchday, true);
+            }
+        });
 
         async function init() {
             updateTickerVisibilityUI();
@@ -593,7 +625,7 @@
 
                     if (!selectError && Array.isArray(existingRows) && existingRows.length > 0) {
                         sentFinalsCache[eventKey] = true;
-                        try { localStorage.setItem('bl_sent_finals', JSON.stringify(sentFinalsCache)); } catch(e){}
+                        safeSetStorage('bl_sent_finals', sentFinalsCache);
                         return;
                     }
 
@@ -620,7 +652,7 @@
                 }
 
                 sentFinalsCache[eventKey] = true;
-                try { localStorage.setItem('bl_sent_finals', JSON.stringify(sentFinalsCache)); } catch(e){}
+                safeSetStorage('bl_sent_finals', sentFinalsCache);
             } catch (e) {
                 console.error("Fehler beim Endergebnis-Push:", e);
             } finally {
@@ -657,11 +689,11 @@
             if (!recentGoalsList.some(g => g.id === uniqueGoalId)) {
                 recentGoalsList.unshift(goalObject);
                 if (recentGoalsList.length > 5) recentGoalsList = recentGoalsList.slice(0, 5);
-                try { localStorage.setItem('bl_recent_goals_cache', JSON.stringify(recentGoalsList)); } catch(e){}
+                safeSetStorage('bl_recent_goals_cache', recentGoalsList);
             }
 
             if (!supabaseClient) {
-                console.warn("Supabase Client nicht initialisiert – Tor nicht gespeichert:", uniqueGoalId);
+                showDebugNotice("❌ Supabase Client nicht initialisiert", true);
                 return;
             }
 
@@ -676,6 +708,7 @@
 
                 if (selectErr) {
                     console.error("Fehler beim Prüfen von sent_goals_bl:", selectErr);
+                    showDebugNotice(`❌ DB-Lese-Fehler sent_goals_bl: ${selectErr.message}`, true);
                     return;
                 }
 
@@ -694,12 +727,13 @@
 
                 if (insertError) {
                     console.error("Fehler beim Eintragen in sent_goals_bl:", insertError);
+                    showDebugNotice(`❌ DB-Speicher-Fehler sent_goals_bl: ${insertError.message} (${insertError.code || ''})`, true);
                     return;
                 }
 
-                console.log("Tor in sent_goals_bl eingetragen:", uniqueGoalId);
+                showDebugNotice(`✅ Tor in sent_goals_bl gespeichert: ${uniqueGoalId}`, false);
 
-                await fetch(`${SUPABASE_URL}/functions/v1/send-push`, {
+                const pushRes = await fetch(`${SUPABASE_URL}/functions/v1/send-push`, {
                     method: 'POST',
                     mode: 'cors',
                     headers: { 'Content-Type': 'application/json' },
@@ -709,8 +743,13 @@
                         body: `Torschütze: ${displayScorer}\n${home} : ${away} (${hScore}:${aScore})`
                     })
                 });
+
+                if (!pushRes.ok) {
+                    showDebugNotice(`⚠️ Tor gespeichert, aber Push-Fehler HTTP ${pushRes.status}`, true);
+                }
             } catch (e) {
                 console.error("Unerwarteter Fehler in checkAllGoalsAndNotify:", e);
+                showDebugNotice(`❌ Fehler: ${e.message}`, true);
             } finally {
                 processingGoals.delete(uniqueGoalId);
             }
@@ -1146,17 +1185,17 @@
                             try {
                                 const evRes = await fetch(`https://v3.football.api-sports.io/fixtures?id=${fixtureId}`, { headers: { "x-apisports-key": apiKey } });
                                 const evData = await evRes.json();
-                                if(evData.response) {
+                                if(evData.response && evData.response.length > 0) {
                                     events = evData.response[0].events || [];
                                     if (isFinished) {
                                         fixtureDetailsCache[fixtureId] = events;
-                                        try { localStorage.setItem('bl_fixture_details_cache', JSON.stringify(fixtureDetailsCache)); } catch(e){}
+                                        safeSetStorage('bl_fixture_details_cache', fixtureDetailsCache);
                                     }
                                 }
                             } catch(err) {}
                         } else if (isFinished && events.length > 0) {
                             fixtureDetailsCache[fixtureId] = events;
-                            try { localStorage.setItem('bl_fixture_details_cache', JSON.stringify(fixtureDetailsCache)); } catch(e){}
+                            safeSetStorage('bl_fixture_details_cache', fixtureDetailsCache);
                         }
                         return { match: m, events: events };
                     });
@@ -1182,7 +1221,7 @@
                                 }
                             }
                             previousScores[prevKey] = { home: goalsHome, away: goalsAway };
-                            try { localStorage.setItem('bl_previous_scores', JSON.stringify(previousScores)); } catch(e){}
+                            safeSetStorage('bl_previous_scores', previousScores);
                         }
 
                         checkFinishedMatchAndNotify(
@@ -1304,9 +1343,15 @@
                     });
                     document.getElementById('tickerTrack').innerHTML = tickerHtml + tickerHtml;
                     manageSmartPolling(hasLiveGames);
+                } else {
+                    if (data.errors && Object.keys(data.errors).length > 0) {
+                        showDebugNotice(`⚠️ API-Hinweis: ${JSON.stringify(data.errors)}`, true);
+                    }
+                    manageSmartPolling(false);
                 }
             } catch(e) {
-                container.innerHTML = "Fehler beim Laden der Spiele.";
+                if (!background) container.innerHTML = "Fehler beim Laden der Spiele.";
+                manageSmartPolling(false);
             }
         }
 
