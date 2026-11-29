@@ -22,7 +22,7 @@
             --live-red: #ff3333;
             --bayern-red: #dc052d;
         }
-        * { box-sizing: border-box; margin: 0; padding: 0; font-family: system-ui, -apple-system, sans-serif; }
+- { box-sizing: border-box; margin: 0; padding: 0; font-family: system-ui, -apple-system, sans-serif; }
         body { background-color: var(--bg-color); color: var(--text-main); padding: 15px; display: flex; justify-content: center; }
         .container { width: 100%; max-width: 950px; }
 
@@ -200,7 +200,7 @@
         <header>
             <h1>
                 <img src="https://media.api-sports.io/football/leagues/78.png" alt="1. Bundesliga Logo" style="height: 45px; width: 45px; object-fit: contain; vertical-align: middle;">
-                1. Bundesliga
+1. Bundesliga
             </h1>
             <div class="subtitle">Live, Team-Statistiken, Aufstellungen & Bestenlisten (Saison 2026/27)</div>
             <div class="author-sub">
@@ -361,6 +361,7 @@
         let isTickerVisible = safeGetStorage('bl_ticker_visible', true);
         let sentFinalsCache = safeGetStorage('bl_sent_finals', {});
         const processingFinals = new Set();
+        const processingGoals = new Set();
 
         function toggleTicker() {
             isTickerVisible = !isTickerVisible;
@@ -600,7 +601,10 @@
                         .from(FINALS_DEDUP_TABLE)
                         .insert([{ event_key: eventKey }]);
 
-                    if (insertError) return;
+                    if (insertError) {
+                        console.error("Fehler beim Eintragen in FINALS_DEDUP_TABLE:", insertError);
+                        return;
+                    }
 
                     await fetch(`${SUPABASE_URL}/functions/v1/send-push`, {
                         method: 'POST',
@@ -624,21 +628,30 @@
             }
         }
 
-        const processingGoals = new Set();
-
         async function checkAllGoalsAndNotify(home, away, hScore, aScore, latestScorer, matchId, scoringTeam) {
-            if (!latestScorer || latestScorer.includes("Tor") || latestScorer.trim() === "⚽") return;
+            if (hScore === null || hScore === undefined || aScore === null || aScore === undefined) return;
             if (hScore === 0 && aScore === 0) return;
 
-            let cleanPlayer = latestScorer.replace(/⚽\s*/, '').replace(/\(\d+['']\)/, '').replace('(Pen)', '').replace('(ET)', '').trim();
-            let minStr = latestScorer.match(/\(\d+['']\)/) ? ` ${latestScorer.match(/\(\d+['']\)/)[0]}` : '';
-            let uniqueGoalId = `${matchId}_${hScore}:${aScore}`;
+            let rawScorer = (latestScorer || '').trim();
+            let cleanPlayer = rawScorer
+                .replace(/⚽\s*/g, '')
+                .replace(/\(\d+['’]?\)/g, '')
+                .replace(/\(Pen\)/gi, '')
+                .replace(/\(ET\)/gi, '')
+                .replace(/\(\s*\)/g, '')
+                .trim();
 
+            let minMatch = rawScorer.match(/\(\d+['’]?\)/);
+            let minStr = minMatch ? ` ${minMatch[0]}` : '';
+            let displayScorer = cleanPlayer ? `${cleanPlayer}${minStr}` : 'Tor';
+            let teamLabel = scoringTeam || `${home} / ${away}`;
+
+            let uniqueGoalId = `${matchId}_${hScore}:${aScore}`;
             if (processingGoals.has(uniqueGoalId)) return;
 
             let goalObject = {
                 id: uniqueGoalId,
-                text: `<strong>${hScore}:${aScore}</strong> — ${home} vs ${away} (${cleanPlayer}${minStr})`
+                text: `<strong>${hScore}:${aScore}</strong> — ${home} vs ${away} (${displayScorer})`
             };
 
             if (!recentGoalsList.some(g => g.id === uniqueGoalId)) {
@@ -647,32 +660,57 @@
                 try { localStorage.setItem('bl_recent_goals_cache', JSON.stringify(recentGoalsList)); } catch(e){}
             }
 
-            if (!supabaseClient) return;
+            if (!supabaseClient) {
+                console.warn("Supabase Client nicht initialisiert – Tor nicht gespeichert:", uniqueGoalId);
+                return;
+            }
 
             try {
                 processingGoals.add(uniqueGoalId);
-                let { error: insertError } = await supabaseClient
+
+                const { data: existing, error: selectErr } = await supabaseClient
+                    .from('sent_goals_bl')
+                    .select('goal_id')
+                    .eq('goal_id', uniqueGoalId)
+                    .maybeSingle();
+
+                if (selectErr) {
+                    console.error("Fehler beim Prüfen von sent_goals_bl:", selectErr);
+                    return;
+                }
+
+                if (existing) {
+                    return;
+                }
+
+                const { error: insertError } = await supabaseClient
                     .from('sent_goals_bl')
                     .insert([{
                         goal_id: uniqueGoalId,
-                        match_id: matchId,
-                        home_score: hScore,
-                        away_score: aScore
+                        match_id: Number(matchId),
+                        home_score: Number(hScore),
+                        away_score: Number(aScore)
                     }]);
 
-                if (!insertError) {
-                    await fetch(`${SUPABASE_URL}/functions/v1/send-push`, {
-                        method: 'POST',
-                        mode: 'cors',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({
-                            table: 'push_subscriptions_bayern',
-                            title: `⚽ TOR! für ${scoringTeam} zum ${hScore}:${aScore}`,
-                            body: `Torschütze: ${cleanPlayer}${minStr}\n${home} : ${away} (${hScore}:${aScore})`
-                        })
-                    });
+                if (insertError) {
+                    console.error("Fehler beim Eintragen in sent_goals_bl:", insertError);
+                    return;
                 }
+
+                console.log("Tor in sent_goals_bl eingetragen:", uniqueGoalId);
+
+                await fetch(`${SUPABASE_URL}/functions/v1/send-push`, {
+                    method: 'POST',
+                    mode: 'cors',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        table: 'push_subscriptions_bayern',
+                        title: `⚽ TOR! für ${teamLabel} zum ${hScore}:${aScore}`,
+                        body: `Torschütze: ${displayScorer}\n${home} : ${away} (${hScore}:${aScore})`
+                    })
+                });
             } catch (e) {
+                console.error("Unerwarteter Fehler in checkAllGoalsAndNotify:", e);
             } finally {
                 processingGoals.delete(uniqueGoalId);
             }
@@ -692,7 +730,9 @@
                         body: `Das Tor wurde nach Videobeweis zurückgenommen!\nNeuer Spielstand: ${home} - ${away} (${homeScore}:${awayScore})`
                     })
                 });
-            } catch (e) {}
+            } catch (e) {
+                console.error("Fehler beim VAR-Push:", e);
+            }
         }
 
         function showGoalAlert(teamName, scorerInfo, matchInfo) {
@@ -1520,7 +1560,6 @@
             }
         }
 
-        // Start initialization safely on window load
         window.addEventListener('DOMContentLoaded', () => {
             init();
         });
