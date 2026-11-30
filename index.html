@@ -116,6 +116,20 @@
         .scorer-tag { display: inline-flex; align-items: center; gap: 6px; background: #161b22; padding: 3px 10px; border-radius: 4px; border: 1px solid var(--border-color); width: 100%; max-width: 400px; justify-content: center; }
         .scorer-score-badge { font-weight: bold; color: var(--accent-color); background: #21262d; padding: 1px 6px; border-radius: 3px; font-size: 0.75rem; }
 
+        /* Spielkommentar-Feed auf Spielkarte & im Modal */
+        .match-commentary-box { margin-top: 8px; padding-top: 8px; border-top: 1px dashed var(--border-color); display: flex; flex-direction: column; gap: 6px; }
+        .commentary-header { font-size: 0.72rem; font-weight: bold; color: var(--accent-color); text-transform: uppercase; letter-spacing: 0.4px; display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+        .commentary-toggle-btn { background: #21262d; color: var(--accent-color); border: 1px solid var(--border-color); padding: 3px 9px; border-radius: 5px; font-size: 0.72rem; font-weight: bold; cursor: pointer; transition: background 0.15s, border-color 0.15s; }
+        .commentary-toggle-btn:hover { background: #30363d; border-color: var(--accent-color); }
+        .commentary-list { display: flex; flex-direction: column; gap: 5px; }
+        .commentary-list.collapsed { display: none; }
+        .commentary-line { display: flex; gap: 8px; align-items: flex-start; font-size: 0.78rem; background: #161b22; border: 1px solid var(--border-color); border-radius: 6px; padding: 6px 9px; line-height: 1.35; }
+        .commentary-line.is-goal { border-color: rgba(0, 255, 135, 0.45); background: rgba(0, 255, 135, 0.06); }
+        .commentary-line.is-card-red { border-color: rgba(255, 51, 51, 0.5); background: rgba(255, 51, 51, 0.08); }
+        .commentary-min { font-weight: bold; color: var(--accent-color); min-width: 34px; font-variant-numeric: tabular-nums; }
+        .commentary-text { color: var(--text-main); flex: 1; }
+        .commentary-sub { color: var(--text-muted); font-size: 0.72rem; display: block; margin-top: 2px; }
+
         table { width: 100%; border-collapse: collapse; font-size: 0.85rem; }
         th, td { padding: 8px 8px; text-align: left; border-bottom: 1px solid var(--border-color); }
         th { color: var(--text-muted); font-weight: 600; }
@@ -282,6 +296,10 @@
                 <div id="modalEvents">Lade Spielverlauf...</div>
             </div>
             <div style="margin-top: 20px;">
+                <h3 style="font-size: 1rem; color: var(--accent-color); margin-bottom: 10px; border-bottom: 1px solid var(--border-color); padding-bottom: 5px;">Spielkommentare</h3>
+                <div id="modalCommentary">Lade Spielkommentare...</div>
+            </div>
+            <div style="margin-top: 20px;">
                 <h3 style="font-size: 1rem; color: var(--accent-color); margin-bottom: 10px; border-bottom: 1px solid var(--border-color); padding-bottom: 5px;">Formationen, Aufstellungen, Wechsel & Karten</h3>
                 <div id="modalLineups">Lade Aufstellungen & Events...</div>
             </div>
@@ -355,7 +373,6 @@
             try {
                 localStorage.setItem(key, JSON.stringify(value));
             } catch(e) {
-                // Falls localStorage voll ist (z.B. durch Spiel-Caches), große Caches leeren & erneut speichern
                 try {
                     localStorage.removeItem('bl_fixture_details_cache');
                     localStorage.removeItem('bl_player_photo_cache');
@@ -378,8 +395,35 @@
         let fixtureDetailsCache = safeGetStorage('bl_fixture_details_cache', {});
         let isTickerVisible = safeGetStorage('bl_ticker_visible', true);
         let sentFinalsCache = safeGetStorage('bl_sent_finals', {});
+        // true = aufgeklappt, false = zugeklappt (Standard: aufgeklappt)
+        let commentaryOpenState = safeGetStorage('bl_commentary_open_state', {});
         const processingFinals = new Set();
         const processingGoals = new Set();
+
+        function isCommentaryOpen(fixtureId) {
+            const key = String(fixtureId);
+            if (Object.prototype.hasOwnProperty.call(commentaryOpenState, key)) {
+                return Boolean(commentaryOpenState[key]);
+            }
+            return true;
+        }
+
+        function toggleMatchCommentary(fixtureId, event) {
+            if (event) event.stopPropagation();
+            const key = String(fixtureId);
+            const nextOpen = !isCommentaryOpen(fixtureId);
+            commentaryOpenState[key] = nextOpen;
+            safeSetStorage('bl_commentary_open_state', commentaryOpenState);
+
+            const listEl = document.getElementById(`commentary-list-${fixtureId}`);
+            const btnEl = document.getElementById(`commentary-toggle-${fixtureId}`);
+            if (listEl) {
+                listEl.classList.toggle('collapsed', !nextOpen);
+            }
+            if (btnEl) {
+                btnEl.textContent = nextOpen ? '▲ Zuklappen' : '▼ Aufklappen';
+            }
+        }
 
         function showDebugNotice(msg, isError = true) {
             const banner = document.getElementById("apiStatusBanner");
@@ -474,7 +518,6 @@
             }
         }
 
-        // Sofort neu laden & Timer neu starten, wenn App/Tab wieder sichtbar wird
         document.addEventListener('visibilitychange', () => {
             if (!document.hidden && isLivePollingEnabled && currentMatchday) {
                 loadMatchday(currentMatchday, true);
@@ -813,6 +856,158 @@
                     loadMatchday(currentMatchday, true);
                 }
             }, pollingIntervalTime);
+        }
+
+        function buildMatchCommentary(events, home, away, fixtureStatus) {
+            if (!events || events.length === 0) return [];
+
+            let scoreH = 0;
+            let scoreA = 0;
+            const yellowCounts = {};
+            const lines = [];
+
+            const goalPhrases = [
+                "Eiskalt abgeschlossen und drin!",
+                "Der Ball zappelt im Netz!",
+                "Sauber zu Ende gespielt – Treffer!",
+                "Keine Chance für den Keeper!"
+            ];
+
+            events.forEach((ev, idx) => {
+                const min = ev.time?.elapsed ?? "?";
+                const extra = ev.time?.extra ? `+${ev.time.extra}` : "";
+                const minLabel = `${min}${extra}'`;
+                const isHome = ev.team?.id === home.id;
+                const teamName = isHome ? home.name : away.name;
+                const playerName = ev.player?.name || "Unbekannt";
+                const assistName = ev.assist?.name || "";
+                const detail = (ev.detail || "").trim();
+                const detailLower = detail.toLowerCase();
+                const commentsLower = (ev.comments || "").toLowerCase();
+                const pId = ev.player?.id || null;
+
+                if (ev.type === "Goal") {
+                    if (isHome) scoreH++; else scoreA++;
+                    const scoreStr = `${scoreH}:${scoreA}`;
+                    const isPenalty = detailLower.includes("penalty") || detailLower.includes("missed penalty");
+                    const isOwnGoal = detailLower.includes("own goal");
+
+                    if (detailLower.includes("missed penalty")) {
+                        lines.push({
+                            min: minLabel,
+                            typeClass: "",
+                            text: `<b>Strafstoß vergeben!</b> ${playerName} (${teamName}) lässt die Chance vom Punkt liegen.`,
+                            sub: `Spielstand bleibt ${scoreStr}`
+                        });
+                        return;
+                    }
+
+                    const phrase = goalPhrases[(idx + scoreH + scoreA) % goalPhrases.length];
+                    let headline = isOwnGoal
+                        ? `<b>Eigentor (${teamName}):</b> ${playerName} lenkt den Ball ins eigene Tor.`
+                        : isPenalty
+                            ? `<b>TOR per Strafstoß für ${teamName}!</b> ${playerName} verwandelt sicher. ${phrase}`
+                            : `<b>TOR für ${teamName}!</b> ${playerName} trifft. ${phrase}`;
+
+                    const subParts = [`Neuer Spielstand: <b>${scoreStr}</b>`];
+                    if (!isOwnGoal && !isPenalty && assistName) {
+                        subParts.push(`Vorlage: ${assistName}`);
+                    }
+
+                    lines.push({
+                        min: minLabel,
+                        typeClass: "is-goal",
+                        text: headline,
+                        sub: subParts.join(" · ")
+                    });
+                } else if (ev.type === "Card") {
+                    if (pId) yellowCounts[pId] = (yellowCounts[pId] || 0) + 1;
+                    const isSecondYellow = detailLower.includes("second yellow") || detailLower.includes("yellow/red") || detailLower.includes("yellowred") || commentsLower.includes("second yellow") || (pId && yellowCounts[pId] > 1);
+                    const isRed = detailLower.includes("red") || commentsLower.includes("red card");
+
+                    if (isSecondYellow) {
+                        lines.push({
+                            min: minLabel,
+                            typeClass: "is-card-red",
+                            text: `🟨🟥 <b>Gelb-Rot für ${playerName}</b> (${teamName}) – Platzverweis!`,
+                            sub: detail || "Wiederholtes Foulspiel"
+                        });
+                    } else if (isRed) {
+                        lines.push({
+                            min: minLabel,
+                            typeClass: "is-card-red",
+                            text: `🟥 <b>Glatt Rot für ${playerName}</b> (${teamName}) – vom Platz gestellt!`,
+                            sub: detail || "Grobe Unsportlichkeit / Notbremse"
+                        });
+                    } else {
+                        lines.push({
+                            min: minLabel,
+                            typeClass: "",
+                            text: `🟨 <b>Gelbe Karte für ${playerName}</b> (${teamName}).`,
+                            sub: detail || "Verwarnung"
+                        });
+                    }
+                } else if (ev.type === "subst") {
+                    lines.push({
+                        min: minLabel,
+                        typeClass: "",
+                        text: `🔄 <b>Wechsel bei ${teamName}:</b> ${assistName || "Neuer Spieler"} kommt für ${playerName}.`,
+                        sub: detail || "Spielertausch"
+                    });
+                } else if (ev.type === "Var") {
+                    lines.push({
+                        min: minLabel,
+                        typeClass: "",
+                        text: `📺 <b>VAR-Hinweis (${teamName}):</b> ${detail || "Szene wird überprüft."}`,
+                        sub: ev.comments || "Videobeweis"
+                    });
+                }
+            });
+
+            if (fixtureStatus && ["FT", "AET", "PEN"].includes(fixtureStatus.short)) {
+                lines.push({
+                    min: "Ende",
+                    typeClass: "",
+                    text: `🏁 <b>Abpfiff:</b> ${home.name} ${scoreH}:${scoreA} ${away.name}.`,
+                    sub: "Endstand"
+                });
+            }
+
+            return lines.reverse();
+        }
+
+        function renderMatchCommentaryHtml(events, home, away, fixtureStatus, fixtureId = null, collapsible = false) {
+            const items = buildMatchCommentary(events, home, away, fixtureStatus);
+            if (!items.length) return "";
+
+            const rowsHtml = items.map(it => `
+                <div class="commentary-line ${it.typeClass}">
+                    <span class="commentary-min">${it.min}</span>
+                    <div class="commentary-text">
+                        ${it.text}
+                        ${it.sub ? `<span class="commentary-sub">${it.sub}</span>` : ""}
+                    </div>
+                </div>
+            `).join("");
+
+            const isOpen = collapsible && fixtureId !== null ? isCommentaryOpen(fixtureId) : true;
+            const listId = fixtureId !== null ? `id="commentary-list-${fixtureId}"` : "";
+            const btnId = fixtureId !== null ? `id="commentary-toggle-${fixtureId}"` : "";
+            const toggleBtnHtml = collapsible && fixtureId !== null
+                ? `<button type="button" ${btnId} class="commentary-toggle-btn" onclick="toggleMatchCommentary(${fixtureId}, event)">${isOpen ? '▲ Zuklappen' : '▼ Aufklappen'}</button>`
+                : "";
+
+            return `
+                <div class="match-commentary-box">
+                    <div class="commentary-header">
+                        <span>🎙️ Spielkommentare (${items.length} Meldungen)</span>
+                        ${toggleBtnHtml}
+                    </div>
+                    <div ${listId} class="commentary-list ${isOpen ? '' : 'collapsed'}">
+                        ${rowsHtml}
+                    </div>
+                </div>
+            `;
         }
 
         async function loadTopScorers() {
@@ -1323,6 +1518,8 @@
                             scorersHtml += `</div>`;
                         }
 
+                        let commentaryHtml = renderMatchCommentaryHtml(events, home, away, m.fixture.status, fixtureId, true);
+
                         const itemDiv = document.createElement("div");
                         itemDiv.className = "match-card-item" + (isBayernMatch ? " bayern-highlight" : "");
                         itemDiv.onclick = () => openMatchDetails(m.fixture.id);
@@ -1334,6 +1531,7 @@
                             </div>
                             ${matchTimelineHtml}
                             ${scorersHtml}
+                            ${commentaryHtml}
                             <div style="display:flex; justify-content:space-between; align-items:center; margin-top:8px; padding-top:6px; border-top:1px dashed var(--border-color);">
                                 <span style="font-size:0.75rem; color:var(--text-muted);">Spiel-ID: #${m.fixture.id}</span>
                                 <button onclick="event.stopPropagation(); openBetfairOdds(${m.fixture.id}, '${home.name.replace(/'/g, "\\'")}', '${away.name.replace(/'/g, "\\'")}')" style="background:#21262d; border:1px solid var(--border-color); color:var(--accent-color); padding:4px 10px; border-radius:6px; font-size:0.75rem; font-weight:bold; cursor:pointer;">🎯 Betfair Quoten</button>
@@ -1425,6 +1623,7 @@
             modal.style.display = "flex";
             document.getElementById("modalTeamsHeader").innerHTML = "Lade Spieldetails...";
             document.getElementById("modalEvents").innerHTML = "Lade Spielverlauf...";
+            document.getElementById("modalCommentary").innerHTML = "Lade Spielkommentare...";
             document.getElementById("modalLineups").innerHTML = "Lade Aufstellungen...";
             document.getElementById("modalStats").innerHTML = "Lade Statistiken...";
             document.getElementById("modalStatus").textContent = "";
@@ -1509,6 +1708,9 @@
                         }
                     }
                     document.getElementById("modalEvents").innerHTML = timelineHtml;
+
+                    const fullCommentary = renderMatchCommentaryHtml(match.events || [], home, away, match.fixture.status, null, false);
+                    document.getElementById("modalCommentary").innerHTML = fullCommentary || `<div style="color:var(--text-muted); font-size:0.85rem;">Noch keine Spielkommentare vorhanden.</div>`;
 
                     let lineupsHtml = "Aufstellungen noch nicht verfügbar.";
                     if (lineupsData.response && lineupsData.response.length === 2) {
