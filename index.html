@@ -200,7 +200,7 @@
         <header>
             <h1>
                 <img src="https://media.api-sports.io/football/leagues/78.png" alt="1. Bundesliga Logo" style="height: 45px; width: 45px; object-fit: contain; vertical-align: middle;">
-                1. Bundesliga
+1. Bundesliga
             </h1>
             <div class="subtitle">Live, Team-Statistiken, Aufstellungen & Bestenlisten (Saison 2026/27)</div>
             <div class="author-sub">
@@ -355,7 +355,6 @@
             try {
                 localStorage.setItem(key, JSON.stringify(value));
             } catch(e) {
-                // Falls localStorage voll ist (z.B. durch Spiel-Caches), große Caches leeren & erneut speichern
                 try {
                     localStorage.removeItem('bl_fixture_details_cache');
                     localStorage.removeItem('bl_player_photo_cache');
@@ -374,6 +373,10 @@
 
         let recentGoalsList = safeGetStorage('bl_recent_goals_cache', []);
         let playerPhotoCache = safeGetStorage('bl_player_photo_cache', {});
+        const photoQueue = [];
+        const queuedPhotoIds = new Set();
+        const missingPlayerPhotoIds = new Set();
+        let isProcessingPhotoQueue = false;
         let cachedTeamPlayersData = [];
         let fixtureDetailsCache = safeGetStorage('bl_fixture_details_cache', {});
         let isTickerVisible = safeGetStorage('bl_ticker_visible', true);
@@ -411,33 +414,65 @@
         function cachePlayerPhoto(playerId, photoUrl) {
             if (playerId && photoUrl && !playerPhotoCache[playerId]) {
                 playerPhotoCache[playerId] = photoUrl;
+                missingPlayerPhotoIds.delete(String(playerId));
                 safeSetStorage('bl_player_photo_cache', playerPhotoCache);
             }
         }
 
-        async function fetchAndCachePlayerPhoto(playerId) {
-            if (!playerId || playerPhotoCache[playerId]) return;
-            try {
-                const res = await fetch(`https://v3.football.api-sports.io/players?id=${playerId}&season=${season}`, { headers: { "x-apisports-key": apiKey } });
-                const data = await res.json();
-                if (data.response && data.response.length > 0) {
-                    const p = data.response[0].player;
+        function enqueuePlayerPhoto(playerId) {
+            const idKey = String(playerId || '');
+            if (!idKey || playerPhotoCache[idKey] || missingPlayerPhotoIds.has(idKey) || queuedPhotoIds.has(idKey)) {
+                return;
+            }
+            queuedPhotoIds.add(idKey);
+            photoQueue.push(idKey);
+            if (!isProcessingPhotoQueue) {
+                processPhotoQueue();
+            }
+        }
+
+        async function processPhotoQueue() {
+            if (isProcessingPhotoQueue) return;
+            isProcessingPhotoQueue = true;
+
+            while (photoQueue.length > 0) {
+                const playerId = photoQueue.shift();
+                queuedPhotoIds.delete(playerId);
+
+                if (playerPhotoCache[playerId] || missingPlayerPhotoIds.has(playerId)) {
+                    continue;
+                }
+
+                try {
+                    const res = await fetch(`https://v3.football.api-sports.io/players?id=${playerId}&season=${season}`, { headers: { "x-apisports-key": apiKey } });
+                    const data = await res.json();
+                    const p = data.response?.[0]?.player;
                     if (p && p.photo) {
                         cachePlayerPhoto(playerId, p.photo);
                         document.querySelectorAll(`.player-img-${playerId}`).forEach(img => {
                             img.src = p.photo;
                             img.style.display = 'inline-block';
                         });
+                    } else {
+                        missingPlayerPhotoIds.add(playerId);
                     }
+                } catch (e) {
+                    missingPlayerPhotoIds.add(playerId);
                 }
-            } catch (e) {}
+
+                if (photoQueue.length > 0) {
+                    await new Promise(resolve => setTimeout(resolve, 180));
+                }
+            }
+
+            isProcessingPhotoQueue = false;
         }
 
         function getPlayerPhotoHtml(playerId, size = '20px') {
             if (!playerId) return '';
             let photoUrl = playerPhotoCache[playerId] || '';
             if (!photoUrl) {
-                fetchAndCachePlayerPhoto(playerId);
+                enqueuePlayerPhoto(playerId);
             }
             return `<img src="${photoUrl}" class="player-img-${playerId}" style="width:${size}; height:${size}; border-radius:50%; object-fit:cover; vertical-align:middle; margin-right:5px; ${!photoUrl ? 'display:none;' : ''}">`;
         }
@@ -807,7 +842,7 @@
                 smartPollingInterval = null;
             }
             if (!isLivePollingEnabled) return;
-            const pollingIntervalTime = hasLiveGames ? 60000 : 120000;
+            const pollingIntervalTime = hasLiveGames ? 60000 : 300000;
             smartPollingInterval = setInterval(() => {
                 if (currentMatchday && isLivePollingEnabled) {
                     loadMatchday(currentMatchday, true);
@@ -1173,15 +1208,18 @@
                     container.innerHTML = "";
                     let tickerHtml = "";
                     let hasLiveGames = false;
+                    let cacheUpdated = false;
 
                     const matchPromises = data.response.map(async m => {
                         const fixtureId = m.fixture.id;
-                        const isFinished = ['FT', 'AET', 'PEN'].includes(m.fixture.status.short);
-                        let events = m.events || [];
+                        const statusShort = m.fixture.status.short;
+                        const isFinished = ['FT', 'AET', 'PEN'].includes(statusShort);
+                        const isActiveOrFinished = ['1H', '2H', 'ET', 'P', 'HT', 'BT', 'FT', 'AET', 'PEN'].includes(statusShort);
+                        let events = Array.isArray(m.events) && m.events.length > 0 ? m.events : [];
 
                         if (isFinished && fixtureDetailsCache[fixtureId]) {
                             events = fixtureDetailsCache[fixtureId];
-                        } else if (events.length === 0 && ['FT', '1H', '2H', 'ET', 'P', 'HT', 'AET', 'PEN'].includes(m.fixture.status.short)) {
+                        } else if (events.length === 0 && isActiveOrFinished) {
                             try {
                                 const evRes = await fetch(`https://v3.football.api-sports.io/fixtures?id=${fixtureId}`, { headers: { "x-apisports-key": apiKey } });
                                 const evData = await evRes.json();
@@ -1189,18 +1227,21 @@
                                     events = evData.response[0].events || [];
                                     if (isFinished) {
                                         fixtureDetailsCache[fixtureId] = events;
-                                        safeSetStorage('bl_fixture_details_cache', fixtureDetailsCache);
+                                        cacheUpdated = true;
                                     }
                                 }
                             } catch(err) {}
-                        } else if (isFinished && events.length > 0) {
+                        } else if (isFinished && events.length > 0 && !fixtureDetailsCache[fixtureId]) {
                             fixtureDetailsCache[fixtureId] = events;
-                            safeSetStorage('bl_fixture_details_cache', fixtureDetailsCache);
+                            cacheUpdated = true;
                         }
                         return { match: m, events: events };
                     });
 
                     const resolvedMatches = await Promise.all(matchPromises);
+                    if (cacheUpdated) {
+                        safeSetStorage('bl_fixture_details_cache', fixtureDetailsCache);
+                    }
 
                     resolvedMatches.forEach(({ match: m, events }) => {
                         const fixtureId = m.fixture.id;
@@ -1209,7 +1250,7 @@
                         const goalsHome = m.goals.home ?? 0;
                         const goalsAway = m.goals.away ?? 0;
 
-                        let isLive = ["1H", "2H", "ET", "P", "HT"].includes(m.fixture.status.short);
+                        let isLive = ["1H", "2H", "ET", "P", "HT", "BT"].includes(m.fixture.status.short);
                         if (isLive) {
                             hasLiveGames = true;
                             let prevKey = `match_${fixtureId}`;
@@ -1286,7 +1327,7 @@
                                 let playerId = ev.player ? ev.player.id : null;
                                 let playerName = ev.player ? ev.player.name : '';
                                 let photoUrl = playerId ? (playerPhotoCache[playerId] || '') : '';
-                                if (playerId && !photoUrl) fetchAndCachePlayerPhoto(playerId);
+                                if (playerId && !photoUrl) enqueuePlayerPhoto(playerId);
 
                                 let isHomeEv = ev.team.id === home.id;
                                 let teamLogo = isHomeEv ? home.logo : away.logo;
@@ -1484,7 +1525,7 @@
                                 let playerId = ev.player ? ev.player.id : null;
                                 let playerName = ev.player ? ev.player.name : '';
                                 let photoUrl = playerId ? (playerPhotoCache[playerId] || '') : '';
-                                if (playerId && !photoUrl) fetchAndCachePlayerPhoto(playerId);
+                                if (playerId && !photoUrl) enqueuePlayerPhoto(playerId);
 
                                 let isHome = ev.team.id === home.id;
                                 let teamLogo = isHome ? home.logo : away.logo;
